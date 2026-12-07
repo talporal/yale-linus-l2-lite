@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
+from contextlib import asynccontextmanager
 from typing import Any, override
 
 from yalexs_ble import ConnectionInfo, LockInfo, LockState, LockStatus
@@ -49,6 +51,12 @@ class LinusL2NativeOpenLock(YALEXSBLEEntity, LockEntity):
         super().__init__(data)
         self._attr_unique_id = f"{self._device.address}_native_open"
         self._l2_locked: bool | None = None
+        self._pending_commands = 0
+        self._refresh_running = False
+        self._refresh_task: asyncio.Task | None = None
+        self._next_poll = 0.0
+        self._poll_failures = 0
+        self._last_unknown_warning = 0.0
 
     async def async_added_to_hass(self) -> None:
         """Subscribe to Yale callbacks and start L2 state polling."""
@@ -62,13 +70,32 @@ class LinusL2NativeOpenLock(YALEXSBLEEntity, LockEntity):
             )
         )
 
-        self.hass.async_create_task(
-            self._async_refresh_l2_status(),
-            "Linus L2 initial lock status refresh",
-        )
+        self.async_on_remove(self._cancel_refresh)
+        self._schedule_refresh()
+
+    def _cancel_refresh(self) -> None:
+        if self._refresh_task is not None:
+            self._refresh_task.cancel()
+
+    def _schedule_refresh(self) -> None:
+        if self._refresh_task is None or self._refresh_task.done():
+            self._refresh_task = self.hass.async_create_task(
+                self._async_refresh_l2_status(), "Linus L2 status refresh"
+            )
 
     async def _async_scheduled_status_refresh(self, _now) -> None:
-        await self._async_refresh_l2_status()
+        self._schedule_refresh()
+
+    @asynccontextmanager
+    async def _command_scope(self, name: str):
+        self._pending_commands += 1
+        started = time.monotonic()
+        try:
+            yield
+        finally:
+            self._pending_commands -= 1
+            self._next_poll = max(self._next_poll, time.monotonic() + 5)
+            _LOGGER.info("%s: %s service duration %.3fs", self._device.name, name, time.monotonic() - started)
 
     async def _async_refresh_l2_status(self) -> None:
         """Query selector 0x02 and parse the L2 Lite state directly."""
@@ -80,6 +107,11 @@ class LinusL2NativeOpenLock(YALEXSBLEEntity, LockEntity):
             _LOGGER.error("%s: incompatible yalexs_ble PushLock API", push_lock.name)
             return
 
+        if (self._pending_commands or self._refresh_running or operation_lock.locked()
+                or time.monotonic() < self._next_poll):
+            return
+        self._refresh_running = True
+        started = time.monotonic()
         try:
             async with operation_lock:
                 lock = await ensure_connected()
@@ -118,19 +150,27 @@ class LinusL2NativeOpenLock(YALEXSBLEEntity, LockEntity):
             else:
                 # Preserve the last verified state instead of replacing it with
                 # Unknown just because released yalexs_ble doesn't know this code.
-                _LOGGER.warning(
-                    "%s: Unrecognized L2 Lite lock state code 0x%02x raw=%s",
-                    push_lock.name,
-                    state_code,
-                    raw.hex(),
-                )
+                if time.monotonic() - self._last_unknown_warning >= 300 or not self._last_unknown_warning:
+                    self._last_unknown_warning = time.monotonic()
+                    _LOGGER.warning(
+                        "%s: Unrecognized L2 Lite lock state code 0x%02x raw=%s",
+                        push_lock.name, state_code, raw.hex(),
+                    )
+                else:
+                    _LOGGER.debug("%s: L2 raw status=%s", push_lock.name, raw.hex())
 
             self.async_write_ha_state()
+            self._poll_failures = 0
 
         except asyncio.CancelledError:
             raise
         except Exception:
+            self._poll_failures = min(self._poll_failures + 1, 5)
+            self._next_poll = max(self._next_poll, time.monotonic() + min(300, 30 * 2 ** self._poll_failures))
             _LOGGER.exception("%s: L2 direct status query failed", push_lock.name)
+        finally:
+            self._refresh_running = False
+            _LOGGER.debug("%s: status query duration %.3fs", push_lock.name, time.monotonic() - started)
 
     @callback
     @override
@@ -183,17 +223,21 @@ class LinusL2NativeOpenLock(YALEXSBLEEntity, LockEntity):
 
     @override
     async def async_lock(self, **kwargs: Any) -> None:
-        await self._device.lock()
-        await self._async_refresh_l2_status()
+        async with self._command_scope("lock"):
+            await self._device.lock()
 
     @override
     async def async_unlock(self, **kwargs: Any) -> None:
-        await self._device.unlock()
-        await self._async_refresh_l2_status()
+        async with self._command_scope("unlock"):
+            await self._device.unlock()
 
     @override
     async def async_open(self, **kwargs: Any) -> None:
         """Momentarily retract the latch once."""
+        async with self._command_scope("open"):
+            await self._async_open_once()
+
+    async def _async_open_once(self) -> None:
         push_lock = self._device
         operation_lock = getattr(push_lock, "_operation_lock", None)
         ensure_connected = getattr(push_lock, "_ensure_connected", None)
@@ -208,8 +252,11 @@ class LinusL2NativeOpenLock(YALEXSBLEEntity, LockEntity):
         self.async_write_ha_state()
 
         try:
+            queued = time.monotonic()
             async with operation_lock:
+                acquired = time.monotonic()
                 lock = await ensure_connected()
+                connected = time.monotonic()
                 session = getattr(lock, "session", None)
                 if session is None:
                     raise HomeAssistantError("Yale BLE session is not initialized")
@@ -218,6 +265,9 @@ class LinusL2NativeOpenLock(YALEXSBLEEntity, LockEntity):
                     Commands.UNLOCK, UNLATCH_OPERATION_BYTE
                 )
                 await session.execute(command, "linus_l2_native_open")
+                _LOGGER.info("%s: open timing queue=%.3fs connect=%.3fs command=%.3fs",
+                             push_lock.name, acquired - queued, connected - acquired,
+                             time.monotonic() - connected)
 
         except HomeAssistantError:
             raise
@@ -238,4 +288,3 @@ class LinusL2NativeOpenLock(YALEXSBLEEntity, LockEntity):
             self._attr_is_open = False
             self.async_write_ha_state()
 
-        await self._async_refresh_l2_status()
