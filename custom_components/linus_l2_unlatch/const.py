@@ -14,5 +14,5 @@ L2_STATUS_UNLOCKED = 0x02
 L2_STATUS_LOCKED = 0x04
 
 # Poll often enough to notice a physical-button change without being excessive.
-LOCK_STATUS_REFRESH_INTERVAL = timedelta(seconds=10)
+LOCK_STATUS_REFRESH_INTERVAL = timedelta(seconds=30)
 BATTERY_REFRESH_INTERVAL = timedelta(minutes=15)
