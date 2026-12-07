@@ -68,6 +68,9 @@ class _BatteryBase(YALEXSBLEEntity, SensorEntity):
         operation_lock = getattr(push_lock, "_operation_lock", None)
         ensure_connected = getattr(push_lock, "_ensure_connected", None)
 
+        if operation_lock is None or ensure_connected is None or operation_lock.locked():
+            return
+
         try:
             async with operation_lock:
                 lock = await ensure_connected()

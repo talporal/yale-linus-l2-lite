@@ -21,3 +21,12 @@ Battery percentage and voltage are not verified for L2 Lite. The upstream Yale A
 ## Status
 
 v0.6.0 HACS packaging of the existing v0.5.0 integration; no BLE protocol changes. Hardware compatibility outside the original tested lock is not established.
+
+## v0.7.0 reliability candidate
+
+- 30-second direct status polling, skipped when the shared BLE operation lock is busy or a custom lock command is pending.
+- Five-second post-command polling floor and bounded failure backoff (60–300 seconds).
+- No synchronous direct status refresh after lock/unlock/open; the next eligible periodic refresh reconciles state.
+- Open timing logs split queue, connection and command durations; unknown status warnings are rate-limited.
+- Battery probes skip busy BLE sessions. Existing state and battery decoding remain unchanged pending hardware validation.
+- Inspired by upstream yalexs-ble v7.2/v10 motion-aware polling; does not replace the Home Assistant dependency or backport the full protocol implementation. An in-flight poll can still delay a command. Hardware testing required before release.
