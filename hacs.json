@@ -1,4 +1,5 @@
 {
   "name": "Yale Linus L2 / L2 Lite",
-  "render_readme": true
+  "render_readme": true,
+  "homeassistant": "2026.12.1"
 }
