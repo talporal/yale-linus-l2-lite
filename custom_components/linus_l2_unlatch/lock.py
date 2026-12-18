@@ -17,6 +17,7 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.util import dt as dt_util
 from homeassistant.components.yalexs_ble.entity import YALEXSBLEEntity
 
 from .const import (
@@ -26,6 +27,7 @@ from .const import (
     LOCK_STATUS_REFRESH_INTERVAL,
     UNLATCH_OPERATION_BYTE,
 )
+from .unlatch_observer import UnlatchObserver
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -48,9 +50,11 @@ class LinusL2NativeOpenLock(YALEXSBLEEntity, LockEntity):
     _attr_should_poll = False
 
     def __init__(self, data: Any) -> None:
+        self._l2_locked: bool | None = None
+        self._unlatch_observer = UnlatchObserver()
+        self._attr_extra_state_attributes = {}
         super().__init__(data)
         self._attr_unique_id = f"{self._device.address}_native_open"
-        self._l2_locked: bool | None = None
         self._pending_commands = 0
         self._refresh_running = False
         self._refresh_task: asyncio.Task | None = None
@@ -71,6 +75,7 @@ class LinusL2NativeOpenLock(YALEXSBLEEntity, LockEntity):
         )
 
         self.async_on_remove(self._cancel_refresh)
+        self.async_on_remove(self._unlatch_observer.cancel)
         self._schedule_refresh()
 
     def _cancel_refresh(self) -> None:
@@ -147,6 +152,8 @@ class LinusL2NativeOpenLock(YALEXSBLEEntity, LockEntity):
                 self._attr_is_jammed = False
                 _LOGGER.debug("%s: L2 direct state = LOCKED", push_lock.name)
 
+            elif state_code in (0x02, 0x04, 0x09, 0x0A):
+                _LOGGER.debug("%s: L2 transient state 0x%02x", push_lock.name, state_code)
             else:
                 # Preserve the last verified state instead of replacing it with
                 # Unknown just because released yalexs_ble doesn't know this code.
@@ -237,6 +244,17 @@ class LinusL2NativeOpenLock(YALEXSBLEEntity, LockEntity):
         async with self._command_scope("open"):
             await self._async_open_once()
 
+    @callback
+    def _async_unlatch_confirmed(self) -> None:
+        """Publish the timestamp and event only on a physical latch report."""
+        timestamp = dt_util.utcnow().isoformat()
+        self._attr_extra_state_attributes = {"last_unlatched": timestamp}
+        self.async_write_ha_state()
+        self.hass.bus.async_fire(
+            "linus_l2_unlatched", {"entity_id": self.entity_id, "timestamp": timestamp}
+        )
+        _LOGGER.info("%s: Physical unlatch confirmed", self._device.name)
+
     async def _async_open_once(self) -> None:
         push_lock = self._device
         operation_lock = getattr(push_lock, "_operation_lock", None)
@@ -264,6 +282,12 @@ class LinusL2NativeOpenLock(YALEXSBLEEntity, LockEntity):
                 command = session.build_operation_command(
                     Commands.UNLOCK, UNLATCH_OPERATION_BYTE
                 )
+                # Attach before the command; the actual status arrives after its ACK.
+                try:
+                    if not self._unlatch_observer.arm(session, self._async_unlatch_confirmed):
+                        _LOGGER.warning("%s: Cannot observe unlatch with this BLE library", push_lock.name)
+                except Exception:
+                    _LOGGER.exception("%s: Unlatch observation unavailable", push_lock.name)
                 await session.execute(command, "linus_l2_native_open")
                 _LOGGER.info("%s: open timing queue=%.3fs connect=%.3fs command=%.3fs",
                              push_lock.name, acquired - queued, connected - acquired,
