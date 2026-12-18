@@ -10,8 +10,8 @@ L2_LOCK_STATUS_SELECTOR = 0x02
 L2_BATTERY_STATUS_SELECTOR = 0x03
 
 # Hardware-validated on the user's Linus L2 Lite:
-L2_STATUS_UNLOCKED = 0x02
-L2_STATUS_LOCKED = 0x04
+L2_STATUS_UNLOCKED = 0x03
+L2_STATUS_LOCKED = 0x05
 
 # Poll often enough to notice a physical-button change without being excessive.
 LOCK_STATUS_REFRESH_INTERVAL = timedelta(seconds=30)
