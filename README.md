@@ -30,3 +30,10 @@ v0.6.0 HACS packaging of the existing v0.5.0 integration; no BLE protocol change
 - Open timing logs split queue, connection and command durations; unknown status warnings are rate-limited.
 - Battery probes skip busy BLE sessions. Existing state and battery decoding remain unchanged pending hardware validation.
 - Inspired by upstream yalexs-ble v7.2/v10 motion-aware polling; does not replace the Home Assistant dependency or backport the full protocol implementation. An in-flight poll can still delay a command. Hardware testing required before release.
+
+## v0.7.2 unlatch-confirmation candidate
+
+- Observe the validated lock-only BLE status `0x0A` after a custom Open command; publish the lock's `last_unlatched` timestamp and `linus_l2_unlatched` event once per observed command. No new motor commands or polling are added.
+- The observer is bounded to 15 seconds, restores the original session callback, and does not claim completion on the early acknowledgement.
+- Correct resting state codes to `0x03` (unlocked) and `0x05` (locked), based on observed reports and upstream definitions. Transitional statuses do not overwrite resting state.
+- Uses the currently installed Yale BLE library's private session callback; confirmation is limited to custom Open commands on the observed session. Hardware validation is required.
